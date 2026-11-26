@@ -66,7 +66,7 @@ python scripts/demo_scenarios.py
 规划成功后会返回 `session_id` 和第一步。随后：
 
 1. `POST /api/sessions/{session_id}/confirm`  
-   确认走完当前展示的路段，扣除该段分钟数并移动到下一点。请求体可传 `{"edge_uid": "..."}` 防止旧页面重复提交。
+   确认走完当前展示的路段，扣除该段分钟数并移动到下一点。
 
 2. `POST /api/sessions/{session_id}/outage`  
    仅当下一步是**尚未乘坐过**的电梯、且当前就在该梯口准备搭乘时调用。可以传 `{}`，也可传 `{"elevator_id": "1"}` 或当前 `edge_uid`。
@@ -74,14 +74,35 @@ python scripts/demo_scenarios.py
 3. `GET /api/sessions/{session_id}`  
    随时查看当前位置、下一段和剩余分钟数。
 
+### 当次步骤标识 `step_uid`（防重发 / 防并发）
+
+每个当前步（`step`）都带有一个当次标识 `step_uid`（同时以 `step_token`、`step_id`、`current_step_uid`、`id`、`token` 等同名别名返回，值完全相同；`step.step_uid` 与响应顶层 `step_uid` 一致）。
+
+- **反复查询同一步，标识不变**：连续 `GET` 或收到未改变步骤的失败响应，`step_uid` 都保持不变。
+- **confirm 生效后前进一步，或 outage 换线后，旧标识立即失效**，服务端换发新标识。outage 换线时位置、剩余分钟和 `step_number` 都照旧，只有标识更换。
+- **confirm 和 outage 的请求体都可带 `step_uid`**（`{"step_uid": "step-..."}`；也接受上述别名，或 `X-Step-Uid` 请求头）。两个请求拿同一个 `step_uid` 同时提交时，在会话锁内“校验标识 + 推进/换线 + 换发标识”是原子操作，**最多只有一个生效**，另一个收到 `409 STALE_STEP_UID`，位置、余时和历史不变。
+- **标识过期、不属于本会话或存在歧义时**，返回 `409`，`detail.code` 为 `STALE_STEP_UID`，并带 `refresh_required: true`、当前 `step_uid` 与完整 `detail.step`，提示重新 `GET` 刷新；此时位置、剩余分钟和历史保持原样。`detail.error_code` 进一步区分 `STEP_UID_EXPIRED` / `INVALID_STEP_UID` / `AMBIGUOUS_STEP_UID` / `STEP_UID_REQUIRED`。
+
+### 再次经过同一通道时的旧调用兼容规则
+
+停运绕行可能让访客再次走过此前走过的通道，因此旧的 `edge_uid` / `segment_id` 可能再次等于当前路段，无法区分“第一次”和“这一次”。
+
+- 选路规则不变；路线与历史仍使用原来的 `edge_uid` 和 `segment_id` 对照，不会因增加标识而改写。
+- **旧确认里填的编号若既匹配当前路段、又曾匹配更早的当前步**（同一有向 `edge_uid` 再次出现，或同一 `segment_id` 例如双向路段反向再走），只填该编号会收到 `409 STALE_STEP_UID`，必须改带当次 `step_uid`。
+- **当前路段的 `edge_uid` 或 `segment_id` 任一曾用于更早的当前步时**，即使发空确认 `{}` 也会被拒绝并要求携带当次 `step_uid`；此时 `step.repeated_passage` 与 `step.step_uid_required` 为 `true`，中文 `instruction` 也会提示。
+- 其余旧调用照常：从未重复的步骤上，空确认、正确的 `edge_uid`/`segment_id`、以及原有的各类 `409`（如 `STALE_EDGE_UID`、`ELEVATOR_ALREADY_USED`）行为不变；旧式编号与当前路段不一致时仍返回原错误码，并附带刷新信息。
+
 每一步的 `step` 都包含：
 
+- `step_uid`（当次步骤标识）以及 `step_token` / `step_id` 等别名
+- `step_number`（outage 换线时不变）
 - `current_point`
 - `next_segment`
 - `remaining_minutes`
 - `can_confirm_completion`
 - `can_report_outage`
-- 中文操作提示
+- `repeated_passage` / `step_uid_required` / `refresh_required`
+- 中文操作提示（重复通道时会明确要求回传 `step_uid`）
 
 命令行提交示例：
 
@@ -113,11 +134,12 @@ curl -sS http://localhost:8000/api/guidance/plan \
 
 ## 已验证场景
 
-自动化测试位于 `tests/test_guidance_api.py`，覆盖：
+自动化测试位于 `tests/test_guidance_api.py` 与 `tests/test_step_uid_guards.py`，覆盖：
 
 1. **最快路线来不及绕行**：5 分钟最快路线使用 1 号梯；梯口已用 2 分钟，但避开 1 号梯需 12 分钟。预算 8 分钟时返回 `NO_GUARANTEED_ROUTE` 且不创建会话；预算 10 分钟时改选 9 分钟无电梯安全路线。
 2. **同梯分段搭乘**：1 号梯连续两个乘梯分段。第一次乘坐后，第二步的 `can_report_outage=false`；强行调用 outage 返回 `409 ELEVATOR_ALREADY_USED`，位置和剩余分钟不变；随后可继续第二个分段并到达。
 3. **首次搭乘前停运**：报告后位置不变、乘梯分钟不扣，剩余 8 分钟全部用于 8 分钟绕行，最终准时到达。
 4. 40 点位/8 电梯上限校验、未知会话 404、`/docs` 和 `/health` 可访问。
+5. **步骤标识与重发/并发防护**（`test_step_uid_guards.py`）：标识在反复查询时稳定；outage 换线后位置、余时、步数不变而标识立即更换；构造“绕行后再次经过同一条有向 `edge_uid`”和“双向路段反向后同一 `segment_id` 再次当前”两张图，验证重发第一次的 `edge_uid`、旧 `segment_id` 或空确认都返回 `409 STALE_STEP_UID` 且位置/余时/历史不变，携带当次 `step_uid` 后恰好生效一次；多线程并发同一标识的 confirm×N 以及 confirm/outage 对打×N 都只有一个请求生效，状态只推进/换线一次。
 
 > 说明：会话保存在单进程内存中，Compose 默认只启动一个 Uvicorn 进程；服务重启后会话需要重新规划。

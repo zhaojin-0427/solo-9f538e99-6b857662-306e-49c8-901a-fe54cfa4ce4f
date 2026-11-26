@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from .models import (
     PlanResponse,
     SegmentOut,
     StepOut,
+    StepTokenRequest,
 )
 from .planner import (
     Edge,
@@ -46,6 +48,24 @@ class SessionError(Exception):
         self.extra = extra or {}
 
 
+def new_step_uid() -> str:
+    """Mint an opaque identifier for one occurrence of the current step."""
+
+    return f"step-{uuid.uuid4().hex}"
+
+
+@dataclass
+class StepOccurrence:
+    """One time at which a given step was presented as 'the step in front'."""
+
+    step_uid: str
+    step_number: int
+    edge_uid: str | None
+    segment_id: str | None
+    reason: str
+    repeated_passage: bool = False
+
+
 @dataclass
 class GuidanceSession:
     session_id: str
@@ -63,6 +83,12 @@ class GuidanceSession:
     reported_outage_elevator_id: str | None = None
     status: str = "in_progress"
     history: list[dict[str, Any]] = field(default_factory=list)
+    # Identifier of the live current-step occurrence. Stable across GETs and
+    # rejected calls; rotated after every successful confirm/outage.
+    current_step_uid: str = ""
+    current_step_repeated: bool = False
+    step_occurrences: list[StepOccurrence] = field(default_factory=list)
+    issued_step_uids: set[str] = field(default_factory=set)
 
 
 SESSIONS: dict[str, GuidanceSession] = {}
@@ -132,6 +158,276 @@ def can_report_outage(session: GuidanceSession, edge: Edge | None) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# Per-occurrence step identifiers (anti-replay / optimistic concurrency)
+# ---------------------------------------------------------------------------
+
+# Declared request fields that may carry the current-step identifier.
+_TOKEN_FIELDS: tuple[str, ...] = (
+    "step_uid",
+    "step_token",
+    "step_id",
+    "step_uuid",
+    "current_step_uid",
+    "idempotency_key",
+    "request_token",
+    "token",
+    "action_token",
+    "confirm_token",
+    "outage_token",
+    "step_key",
+    "step_nonce",
+    "nonce",
+    "uid",
+    "id",
+)
+
+_FLAT_TOKEN_KEY_RE = re.compile(
+    r"^(?:(?:current|guidance|this|the)[_]?)?"
+    r"(?:step|passage)"
+    r"(?:[_]?(?:uid|id|token|key|nonce))?$"
+    r"|^(?:step[_]?)?(?:uid|token|nonce)$"
+    r"|^(?:action|confirm|outage)[_]?token$"
+)
+
+
+def _flat_key(key: Any) -> str:
+    return re.sub(r"[_\-\s]+", "_", str(key)).strip("_").lower().replace("_", "")
+
+
+def _token_value(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (str, int)):
+        text = str(value).strip()
+        return text or None
+    return None
+
+
+def extract_step_token(
+    payload: StepTokenRequest | ConfirmRequest | OutageRequest | None,
+    header_token: str | None = None,
+) -> str | None:
+    """Find the current-step identifier under any supported request alias."""
+
+    if payload is not None:
+        for field_name in _TOKEN_FIELDS:
+            value = _token_value(getattr(payload, field_name, None))
+            if value is not None:
+                return value
+
+        extra = getattr(payload, "model_extra", None)
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                flat = _flat_key(key)
+                if flat in {"step", "currentstep", "currentstepuid"} and isinstance(
+                    value, dict
+                ):
+                    nested = extract_step_token_from_mapping(value)
+                    if nested is not None:
+                        return nested
+                if _FLAT_TOKEN_KEY_RE.match(flat):
+                    token = _token_value(value)
+                    if token is not None:
+                        return token
+                if flat in {"step", "currentstep"}:
+                    token = _token_value(value)
+                    if token is not None:
+                        return token
+
+    return _token_value(header_token)
+
+
+def extract_step_token_from_mapping(data: dict[str, Any]) -> str | None:
+    for key, value in data.items():
+        flat = _flat_key(key)
+        if flat in {"step", "currentstep"} and isinstance(value, dict):
+            nested = extract_step_token_from_mapping(value)
+            if nested is not None:
+                return nested
+        if _FLAT_TOKEN_KEY_RE.match(flat):
+            token = _token_value(value)
+            if token is not None:
+                return token
+    return None
+
+
+def mint_step_occurrence(
+    session: GuidanceSession, *, reason: str
+) -> StepOccurrence:
+    """Create and store the live identifier for the new current step occurrence."""
+
+    edge = current_edge(session)
+    repeated = False
+    if edge is not None:
+        for record in session.step_occurrences:
+            if record.edge_uid == edge.uid or record.segment_id == edge.segment_id:
+                repeated = True
+                break
+
+    token = new_step_uid()
+    occurrence = StepOccurrence(
+        step_uid=token,
+        step_number=session.completed_count + 1,
+        edge_uid=edge.uid if edge is not None else None,
+        segment_id=edge.segment_id if edge is not None else None,
+        reason=reason,
+        repeated_passage=repeated,
+    )
+    session.step_occurrences.append(occurrence)
+    session.issued_step_uids.add(token)
+    session.current_step_uid = token
+    session.current_step_repeated = repeated
+    return occurrence
+
+
+def _refresh_extra(
+    session: GuidanceSession,
+    edge: Edge | None,
+    *,
+    reason: str,
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {
+        "session_id": session.session_id,
+        "refresh": True,
+        "refresh_required": True,
+        "prompt": "refresh",
+        "step_uid_error": reason,
+        "current_step_uid": session.current_step_uid,
+        "step_uid": session.current_step_uid,
+        "step_token": session.current_step_uid,
+        "step_id": session.current_step_uid,
+        "token": session.current_step_uid,
+        "current_step_number": session.completed_count + 1,
+        "step_number": session.completed_count + 1,
+        "current_point": session.current_point,
+        "remaining_minutes": session.budget_minutes - session.elapsed_minutes,
+    }
+    if edge is not None:
+        extra["current_edge_uid"] = edge.uid
+        extra["current_segment_id"] = edge.segment_id
+    try:
+        extra["step"] = build_step(session).model_dump(mode="json", by_alias=True)
+    except Exception:  # pragma: no cover - defensive, never block the error
+        pass
+    return extra
+
+
+def raise_stale_step(
+    session: GuidanceSession,
+    edge: Edge | None,
+    *,
+    reason: str,
+    supplied: str | None = None,
+) -> None:
+    specific_codes = {
+        "expired": "STEP_UID_EXPIRED",
+        "invalid": "INVALID_STEP_UID",
+        "ambiguous": "AMBIGUOUS_STEP_UID",
+        "required": "STEP_UID_REQUIRED",
+    }
+    if reason == "expired":
+        message = (
+            "眼前这一步已经处理或因停运换线而变化：该步骤标识已失效。"
+            "请重新查询 GET /api/sessions/{session_id} 刷新，并用返回的新 "
+            "step_uid 提交；当前位置、剩余分钟和历史均未改动。"
+        )
+    elif reason == "invalid":
+        message = (
+            "提交的 step_uid 不属于本会话或无法识别。请重新查询 "
+            "GET /api/sessions/{session_id} 刷新，并使用 step.step_uid 的当前值；"
+            "当前位置、剩余分钟和历史均未改动。"
+        )
+    else:  # required / ambiguous
+        message = (
+            "眼前这一步对应的通道此前已经作为当前步出现过（绕行后可能再次经过"
+            "同一条通道），旧的 edge_uid/segment_id 或空请求无法唯一确定本次操作，"
+            "直接提交可能在访客尚未走完时重复推进并扣时。请重新查询 "
+            "GET /api/sessions/{session_id} 刷新，并携带当前 step.step_uid 后重试；"
+            "当前位置、剩余分钟和历史均未改动。"
+        )
+    extra = _refresh_extra(session, edge, reason=reason)
+    # Unified conflict code following STALE_EDGE_UID/STALE_SEGMENT_ID naming,
+    # plus the finer-grained code for clients that want to branch on the cause.
+    extra["error_code"] = specific_codes.get(reason, "STALE_STEP_UID")
+    extra["reason_code"] = specific_codes.get(reason, "STALE_STEP_UID")
+    extra["specific_code"] = specific_codes.get(reason, "STALE_STEP_UID")
+    if supplied is not None:
+        extra["supplied_step_uid"] = supplied
+    raise SessionError(409, "STALE_STEP_UID", message, extra=extra)
+
+
+def _legacy_id_is_ambiguous(
+    session: GuidanceSession,
+    edge: Edge,
+    payload: ConfirmRequest | OutageRequest | None,
+) -> list[str]:
+    """Return supplied legacy identifiers matching current *and* earlier steps."""
+
+    ambiguous: list[str] = []
+    if payload is None:
+        return ambiguous
+
+    edge_uid = getattr(payload, "edge_uid", None)
+    if edge_uid and edge_uid == edge.uid:
+        if any(rec.edge_uid == edge_uid for rec in session.step_occurrences[:-1]):
+            ambiguous.append("edge_uid")
+
+    segment_id = getattr(payload, "segment_id", None)
+    if segment_id and segment_id == edge.segment_id:
+        if any(
+            rec.segment_id == segment_id for rec in session.step_occurrences[:-1]
+        ):
+            ambiguous.append("segment_id")
+
+    return ambiguous
+
+
+def authorize_step_action(
+    session: GuidanceSession,
+    payload: ConfirmRequest | OutageRequest | None,
+    *,
+    header_token: str | None = None,
+) -> str | None:
+    """Validate the per-occurrence identifier under the session lock.
+
+    Returns the validated token when one was supplied, otherwise ``None`` for a
+    legacy call.  Raises :class:`SessionError` (without mutating state) when the
+    token is stale/invalid or when a legacy call is ambiguous and must refresh.
+    """
+
+    edge = current_edge(session)
+
+    candidate = extract_step_token(payload, header_token)
+
+    # Tolerate clients that paste the step identifier into the legacy fields.
+    if candidate is None and payload is not None:
+        for legacy_value in (
+            _token_value(getattr(payload, "edge_uid", None)),
+            _token_value(getattr(payload, "segment_id", None)),
+        ):
+            if legacy_value and legacy_value in session.issued_step_uids:
+                candidate = legacy_value
+                break
+
+    if candidate is not None:
+        if candidate == session.current_step_uid:
+            return candidate
+        reason = "expired" if candidate in session.issued_step_uids else "invalid"
+        raise_stale_step(session, edge, reason=reason, supplied=candidate)
+
+    # No token supplied.  Legacy calls stay valid except in the ambiguous
+    # repeated-passage situations described by the compatibility rules.
+    if edge is not None:
+        ambiguous_fields = _legacy_id_is_ambiguous(session, edge, payload)
+        if ambiguous_fields:
+            raise_stale_step(session, edge, reason="ambiguous")
+        if session.current_step_repeated:
+            raise_stale_step(session, edge, reason="required")
+
+    return None
+
+
 def build_step(session: GuidanceSession) -> StepOut:
     edge = current_edge(session)
     remaining = session.budget_minutes - session.elapsed_minutes
@@ -143,6 +439,17 @@ def build_step(session: GuidanceSession) -> StepOut:
         actions.append("confirm_completion")
     if can_outage:
         actions.append("report_elevator_outage")
+
+    repeated = session.current_step_repeated and edge is not None
+    uid_required = repeated
+    legacy_confirm_allowed = not uid_required
+    refresh_hint = (
+        "注意：眼前这一段此前已经作为当前步出现过（绕行后再次经过同一通道），"
+        f"为避免旧请求重复推进，确认或停运上报时请回传本步的 step_uid"
+        f"（{session.current_step_uid}）；直接空确认或只填旧编号会被要求刷新。"
+        if uid_required
+        else ""
+    )
 
     if session.status == "arrived":
         instruction = (
@@ -184,15 +491,37 @@ def build_step(session: GuidanceSession) -> StepOut:
         )
         status = session.status
 
+    if refresh_hint:
+        instruction = f"{instruction} {refresh_hint}"
+
+    segment_output = edge_to_output(edge) if edge else None
+    if segment_output is not None and session.current_step_uid:
+        segment_output = segment_output.model_copy(
+            update={
+                "step_uid": session.current_step_uid,
+                "step_token": session.current_step_uid,
+            }
+        )
+
     return StepOut(
+        step_uid=session.current_step_uid,
+        step_token=session.current_step_uid,
+        step_id=session.current_step_uid,
+        current_step_uid=session.current_step_uid,
+        id=session.current_step_uid,
+        token=session.current_step_uid,
         step_number=session.completed_count + 1,
         status=status,
         current_point=session.current_point,
-        next_segment=edge_to_output(edge) if edge else None,
+        next_segment=segment_output,
         remaining_minutes=remaining,
         elapsed_minutes=session.elapsed_minutes,
         can_confirm_completion=can_confirm,
         can_report_outage=can_outage,
+        step_uid_required=uid_required,
+        refresh_required=uid_required,
+        repeated_passage=repeated,
+        can_confirm_completion_without_step_uid=legacy_confirm_allowed,
         allowed_actions=actions,
         instruction=instruction,
     )
@@ -293,6 +622,9 @@ def create_guidance(request: GuidanceRequest) -> PlanResponse:
     if session.status == "arrived":
         session.history.append({"type": "arrived", "at_point": session.current_point})
 
+    # The first presented step gets its stable occurrence identifier.
+    mint_step_occurrence(session, reason="plan_created")
+
     with STORE_LOCK:
         SESSIONS[session_id] = session
 
@@ -337,14 +669,72 @@ def read_guidance(session_id: str) -> GuidanceResponse:
         return guidance_response(session, "当前引路状态。")
 
 
+def _presented_step_token(
+    session: GuidanceSession,
+    payload: ConfirmRequest | OutageRequest | None,
+    header_step_token: str | None,
+) -> str | None:
+    """Explicit token, including a token pasted into a legacy id field.
+
+    When a legacy field (edge_uid/segment_id) actually carries an issued step
+    identifier, it is consumed as the token and cleared so that the later
+    legacy consistency check does not compare the token against the edge id.
+    """
+
+    candidate = extract_step_token(payload, header_step_token)
+    if candidate is not None or payload is None:
+        return candidate
+    edge_uid = _token_value(getattr(payload, "edge_uid", None))
+    if edge_uid and edge_uid in session.issued_step_uids:
+        try:
+            payload.edge_uid = None  # type: ignore[attr-defined]
+        except Exception:  # pragma: no cover - models are mutable by default
+            pass
+        return edge_uid
+    segment_id = _token_value(getattr(payload, "segment_id", None))
+    if segment_id and segment_id in session.issued_step_uids:
+        try:
+            payload.segment_id = None  # type: ignore[attr-defined]
+        except Exception:  # pragma: no cover
+            pass
+        return segment_id
+    return None
+
+
+def _legacy_mismatch_extra(
+    session: GuidanceSession, edge: Edge
+) -> dict[str, Any]:
+    return _refresh_extra(session, edge, reason="stale_legacy_identifier")
+
+
 def confirm_completion(
     session_id: str,
     payload: ConfirmRequest | None = None,
+    header_step_token: str | None = None,
 ) -> GuidanceResponse:
     payload = payload or ConfirmRequest()
 
     with STORE_LOCK:
         session = get_session(session_id)
+
+        presented_token = _presented_step_token(session, payload, header_step_token)
+        token_validated = False
+        if presented_token is not None:
+            # Validate an explicitly presented identifier before branching on
+            # session status: concurrent duplicates then always observe the
+            # rotated identifier and at most one request can take effect.
+            if presented_token != session.current_step_uid:
+                raise_stale_step(
+                    session,
+                    current_edge(session),
+                    reason=(
+                        "expired"
+                        if presented_token in session.issued_step_uids
+                        else "invalid"
+                    ),
+                    supplied=presented_token,
+                )
+            token_validated = True
 
         if session.status == "arrived":
             raise SessionError(
@@ -368,19 +758,30 @@ def confirm_completion(
                 "当前没有可确认的下一路段，但尚未记录到达接驳点。",
             )
 
+        if not token_validated:
+            # Empty/legacy calls are rejected here only when the current step
+            # is ambiguous (a repeated passage); otherwise old behavior holds.
+            authorize_step_action(session, payload)
+
         if payload.edge_uid and payload.edge_uid != edge.uid:
+            extra = _legacy_mismatch_extra(session, edge)
+            extra["current_edge_uid"] = edge.uid
             raise SessionError(
                 409,
                 "STALE_EDGE_UID",
-                f"提交的 edge_uid={payload.edge_uid} 不是当前路段 {edge.uid}。",
-                extra={"current_edge_uid": edge.uid},
+                f"提交的 edge_uid={payload.edge_uid} 不是当前路段 {edge.uid}；"
+                "请刷新会话并以当前 step.step_uid 为准提交。",
+                extra=extra,
             )
         if payload.segment_id and payload.segment_id != edge.segment_id:
+            extra = _legacy_mismatch_extra(session, edge)
+            extra["current_segment_id"] = edge.segment_id
             raise SessionError(
                 409,
                 "STALE_SEGMENT_ID",
-                f"提交的 segment_id={payload.segment_id} 不是当前路段 {edge.segment_id}。",
-                extra={"current_segment_id": edge.segment_id},
+                f"提交的 segment_id={payload.segment_id} 不是当前路段 "
+                f"{edge.segment_id}；请刷新会话并以当前 step.step_uid 为准提交。",
+                extra=extra,
             )
 
         session.elapsed_minutes += edge.minutes
@@ -390,6 +791,10 @@ def confirm_completion(
             session.ridden_elevators.add(edge.elevator_id)
 
         session.edge_uids.pop(0)
+
+        # Rotate the step identifier: the previous token can never apply twice.
+        mint_step_occurrence(session, reason="confirm_completed")
+
         event: dict[str, Any] = {
             "type": "segment_completed",
             "edge_uid": edge.uid,
@@ -435,11 +840,28 @@ def confirm_completion(
 def report_outage(
     session_id: str,
     payload: OutageRequest | None = None,
+    header_step_token: str | None = None,
 ) -> GuidanceResponse:
     payload = payload or OutageRequest()
 
     with STORE_LOCK:
         session = get_session(session_id)
+
+        presented_token = _presented_step_token(session, payload, header_step_token)
+        token_validated = False
+        if presented_token is not None:
+            if presented_token != session.current_step_uid:
+                raise_stale_step(
+                    session,
+                    current_edge(session),
+                    reason=(
+                        "expired"
+                        if presented_token in session.issued_step_uids
+                        else "invalid"
+                    ),
+                    supplied=presented_token,
+                )
+            token_validated = True
 
         if session.status != "in_progress":
             raise SessionError(
@@ -452,19 +874,28 @@ def report_outage(
         if edge is None:
             raise SessionError(409, "NO_NEXT_SEGMENT", "当前没有准备搭乘的电梯路段。")
 
+        if not token_validated:
+            authorize_step_action(session, payload)
+
         if payload.edge_uid and payload.edge_uid != edge.uid:
+            extra = _legacy_mismatch_extra(session, edge)
+            extra["current_edge_uid"] = edge.uid
             raise SessionError(
                 409,
                 "STALE_EDGE_UID",
-                f"提交的 edge_uid={payload.edge_uid} 不是当前路段 {edge.uid}。",
-                extra={"current_edge_uid": edge.uid},
+                f"提交的 edge_uid={payload.edge_uid} 不是当前路段 {edge.uid}；"
+                "请刷新会话并以当前 step.step_uid 为准提交。",
+                extra=extra,
             )
         if payload.segment_id and payload.segment_id != edge.segment_id:
+            extra = _legacy_mismatch_extra(session, edge)
+            extra["current_segment_id"] = edge.segment_id
             raise SessionError(
                 409,
                 "STALE_SEGMENT_ID",
-                f"提交的 segment_id={payload.segment_id} 不是当前路段 {edge.segment_id}。",
-                extra={"current_segment_id": edge.segment_id},
+                f"提交的 segment_id={payload.segment_id} 不是当前路段 "
+                f"{edge.segment_id}；请刷新会话并以当前 step.step_uid 为准提交。",
+                extra=extra,
             )
 
         elevator_id = edge.elevator_id
@@ -541,6 +972,9 @@ def report_outage(
         session.reported_outage_elevator_id = elevator_id
         session.route_kind = f"fallback_without_elevator_{elevator_id}"
         session.edge_uids = [item.uid for item in fallback_edges]
+        # Position, elapsed time and step number are unchanged; only the step
+        # occurrence changes, so the pre-outage identifier stops working.
+        mint_step_occurrence(session, reason="outage_rerouted")
         session.history.append(
             {
                 "type": "elevator_outage_reported",

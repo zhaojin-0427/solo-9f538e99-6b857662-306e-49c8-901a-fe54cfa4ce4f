@@ -339,25 +339,76 @@ class GuidanceRequest(BaseModel):
         return self
 
 
-class ConfirmRequest(BaseModel):
-    """Confirm that the currently displayed segment has been completed."""
+class StepTokenRequest(BaseModel):
+    """Shared per-current-step identifier fields for confirm/outage.
 
-    model_config = ConfigDict(extra="ignore")
+    ``step_uid`` is the canonical name; the aliases keep the API tolerant of
+    clients and docs pages that refer to the same occurrence identifier with
+    another common name.  Every alias carries the same value.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    step_uid: str | None = Field(
+        default=None,
+        description=(
+            "访客眼前这一步的当次标识（step_uid）。从 plan 或 GET 会话返回的 "
+            "step.step_uid 原样复制即可。同一步反复查询保持不变；一旦 confirm "
+            "生效或 outage 换线，旧标识立即失效，需要重新刷新获取新标识。"
+            "再次经过同一条通道时，必须携带当次 step_uid，旧的 edge_uid/"
+            "segment_id 或空确认不再单独生效。"
+        ),
+        examples=["step-9f1c7a2e4b"],
+    )
+    step_token: str | None = Field(
+        default=None, description="step_uid 的别名，取值完全相同。"
+    )
+    step_id: str | None = Field(
+        default=None, description="step_uid 的别名，取值完全相同。"
+    )
+    step_uuid: str | None = Field(
+        default=None, description="step_uid 的别名，取值完全相同。"
+    )
+    current_step_uid: str | None = Field(
+        default=None, description="step_uid 的别名，取值完全相同。"
+    )
+    idempotency_key: str | None = Field(
+        default=None, description="step_uid 的兼容别名（由服务端按步签发）。"
+    )
+    request_token: str | None = Field(
+        default=None, description="step_uid 的别名，取值完全相同。"
+    )
+    token: str | None = Field(default=None, description="step_uid 的别名。")
+    action_token: str | None = Field(default=None, description="step_uid 的别名。")
+    confirm_token: str | None = Field(default=None, description="step_uid 的别名。")
+    outage_token: str | None = Field(default=None, description="step_uid 的别名。")
+    step_key: str | None = Field(default=None, description="step_uid 的别名。")
+    step_nonce: str | None = Field(default=None, description="step_uid 的别名。")
+    nonce: str | None = Field(default=None, description="step_uid 的别名。")
+
+
+class ConfirmRequest(StepTokenRequest):
+    """Confirm that the currently displayed segment has been completed."""
 
     edge_uid: str | None = Field(
         default=None,
-        description="可选。若填写，必须与当前下一步的内部有向路段 UID 一致，用于防止重复提交。",
+        description=(
+            "可选。若填写，必须与当前下一步的内部有向路段 UID 一致，用于防止重复提交。"
+            "若该 edge_uid 还曾对应更早的当前步（绕行后再次经过同一路段），"
+            "则它本身已不足以定位“眼前这一次”，必须同时携带当次 step_uid。"
+        ),
     )
     segment_id: str | None = Field(
         default=None,
-        description="可选。若填写，必须与当前下一步的业务路段编号一致。",
+        description=(
+            "可选。若填写，必须与当前下一步的业务路段编号一致。若该编号曾用于"
+            "更早的当前步（例如双向路段反向再次经过），必须同时携带当次 step_uid。"
+        ),
     )
 
 
-class OutageRequest(BaseModel):
+class OutageRequest(StepTokenRequest):
     """Report that the elevator at the current boarding point is out of service."""
-
-    model_config = ConfigDict(extra="ignore")
 
     edge_uid: str | None = Field(default=None, description="可选：当前乘梯路段的内部 UID。")
     segment_id: str | None = Field(default=None, description="可选：当前乘梯路段编号。")
@@ -395,6 +446,14 @@ class SegmentOut(BaseModel):
     )
     elevator_id: str | None = None
     instruction: str
+    step_uid: str | None = Field(
+        default=None,
+        description=(
+            "仅当该路段作为 step.next_segment（访客眼前的那一步）返回时填写，"
+            "与 step.step_uid 相同；路线列表中的路段不带此标识。"
+        ),
+    )
+    step_token: str | None = Field(default=None, description="step_uid 的别名。")
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -402,6 +461,28 @@ class SegmentOut(BaseModel):
 class StepOut(BaseModel):
     """The current location and next action shown at every guidance step."""
 
+    step_uid: str = Field(
+        default="",
+        description=(
+            "访客眼前这一步的当次标识。同一当前步反复查询保持不变；confirm 生效或"
+            "outage 换线后立即更换，旧值失效。再次经过同一条通道时，confirm/outage "
+            "必须回传此值以避免旧请求重复推进。"
+        ),
+        examples=["step-9f1c7a2e4b"],
+    )
+    step_token: str | None = Field(
+        default=None, description="step_uid 的别名，取值完全相同。"
+    )
+    step_id: str | None = Field(default=None, description="step_uid 的别名。")
+    step_uuid: str | None = Field(default=None, description="step_uid 的别名。")
+    current_step_uid: str | None = Field(
+        default=None, description="step_uid 的别名。"
+    )
+    idempotency_key: str | None = Field(
+        default=None, description="step_uid 的兼容别名。"
+    )
+    id: str | None = Field(default=None, description="step_uid 的别名。")
+    token: str | None = Field(default=None, description="step_uid 的别名。")
     step_number: int
     status: str
     current_point: str
@@ -410,8 +491,43 @@ class StepOut(BaseModel):
     elapsed_minutes: int
     can_confirm_completion: bool
     can_report_outage: bool
+    step_uid_required: bool = Field(
+        default=False,
+        description=(
+            "为 true 时表示眼前这一步存在历史歧义（当前路段的 edge_uid 或 "
+            "segment_id 曾用于更早的当前步），空确认或只填旧编号的请求会被 "
+            "409 拒绝，必须携带本 step_uid。"
+        ),
+    )
+    refresh_required: bool = Field(
+        default=False,
+        description="同 step_uid_required：为 true 时请刷新并回传本 step_uid。",
+    )
+    repeated_passage: bool = Field(
+        default=False,
+        description="当前路段是否在更早的当前步出现过（绕行后再次经过同一通道）。",
+    )
+    can_confirm_completion_without_step_uid: bool = Field(
+        default=True,
+        description="旧式空确认/仅 edge_uid、segment_id 调用是否仍可直接生效。",
+    )
     allowed_actions: list[str]
     instruction: str
+
+    @model_validator(mode="after")
+    def _mirror_step_identity_aliases(self) -> StepOut:
+        for alias_name in (
+            "step_token",
+            "step_id",
+            "step_uuid",
+            "current_step_uid",
+            "idempotency_key",
+            "id",
+            "token",
+        ):
+            if getattr(self, alias_name) is None:
+                object.__setattr__(self, alias_name, self.step_uid)
+        return self
 
 
 class ContingencyOut(BaseModel):
@@ -448,9 +564,21 @@ class PlanResponse(BaseModel):
         description="未出现在推荐路线中的电梯；它们停运不影响该路线。",
     )
     step: StepOut | None = None
+    step_uid: str | None = Field(
+        default=None, description="step.step_uid 的顶层便捷字段。"
+    )
+    step_token: str | None = Field(default=None, description="step_uid 的别名。")
     fastest_minutes: int | None = None
     fastest_path_points: list[str] = Field(default_factory=list)
     reason_code: str | None = None
+
+    @model_validator(mode="after")
+    def _mirror_plan_step_uid(self) -> PlanResponse:
+        if self.step is not None and self.step_uid is None:
+            self.step_uid = self.step.step_uid
+            if self.step_token is None:
+                self.step_token = self.step.step_uid
+        return self
 
 
 class GuidanceResponse(BaseModel):
@@ -459,6 +587,12 @@ class GuidanceResponse(BaseModel):
     session_id: str
     status: SessionStatus
     message: str
+    step_uid: str | None = Field(
+        default=None, description="与 step.step_uid 相同的当次步骤标识。"
+    )
+    step_token: str | None = Field(default=None, description="step_uid 的别名。")
+    step_id: str | None = Field(default=None, description="step_uid 的别名。")
+    current_step_uid: str | None = Field(default=None, description="step_uid 的别名。")
     current_point: str
     remaining_minutes: int
     elapsed_minutes: int
@@ -468,3 +602,15 @@ class GuidanceResponse(BaseModel):
     route_segments: list[SegmentOut]
     step: StepOut
     history: list[dict[str, Any]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _mirror_top_level_step_uid(self) -> GuidanceResponse:
+        uid = self.step.step_uid if self.step is not None else None
+        if uid is None:
+            return self
+        if self.step_uid is None:
+            self.step_uid = uid
+        for alias_name in ("step_token", "step_id", "current_step_uid"):
+            if getattr(self, alias_name) is None:
+                object.__setattr__(self, alias_name, self.step_uid)
+        return self

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import Body, FastAPI, Request
+from fastapi import Body, FastAPI, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
@@ -46,7 +46,12 @@ app = FastAPI(
         "因此返回的方案保证至多一台电梯停运时仍可准时到达；在所有满足保证的方案中，"
         "无停运时的总用时最短。\n\n"
         "无解时返回 `guaranteed=false` 且不创建会话。沿途用 confirm 确认走完当前路段；"
-        "首次在梯口准备搭乘时可用 outage 报告停运。已成功乘过的梯不能再报停运。"
+        "首次在梯口准备搭乘时可用 outage 报告停运。已成功乘过的梯不能再报停运。\n\n"
+        "每个 `step` 都带当次标识 `step_uid`：反复查询同一步其值不变；confirm 生效或 "
+        "outage 换线后旧标识立即失效。confirm/outage 回传同一个 `step_uid` 即可防止"
+        "旧请求重发和并发重复提交（同一标识最多生效一个）。停运绕行若再次经过同一通道，"
+        "旧的 edge_uid/segment_id 或空确认会因歧义被 `409 STALE_STEP_UID` 拒绝，"
+        "按提示重新 GET 并回传当前 `step_uid` 即可，位置、余时和历史不会被改动。"
     ),
     openapi_tags=tags_metadata,
 )
@@ -111,8 +116,20 @@ def read_session(session_id: str) -> GuidanceResponse:
 def confirm_segment(
     session_id: str,
     payload: ConfirmRequest | None = Body(default=None),
+    step_uid: str | None = Query(default=None),
+    step_token: str | None = Query(default=None),
+    x_step_uid: str | None = Header(default=None),
+    x_step_token: str | None = Header(default=None),
+    x_current_step_uid: str | None = Header(default=None),
 ) -> GuidanceResponse:
-    return confirm_completion(session_id, payload)
+    fallback_step_uid = (
+        x_step_uid
+        or x_step_token
+        or x_current_step_uid
+        or step_uid
+        or step_token
+    )
+    return confirm_completion(session_id, payload, fallback_step_uid)
 
 
 @app.post(
@@ -124,5 +141,17 @@ def confirm_segment(
 def report_current_outage(
     session_id: str,
     payload: OutageRequest | None = Body(default=None),
+    step_uid: str | None = Query(default=None),
+    step_token: str | None = Query(default=None),
+    x_step_uid: str | None = Header(default=None),
+    x_step_token: str | None = Header(default=None),
+    x_current_step_uid: str | None = Header(default=None),
 ) -> GuidanceResponse:
-    return report_outage(session_id, payload)
+    fallback_step_uid = (
+        x_step_uid
+        or x_step_token
+        or x_current_step_uid
+        or step_uid
+        or step_token
+    )
+    return report_outage(session_id, payload, fallback_step_uid)
